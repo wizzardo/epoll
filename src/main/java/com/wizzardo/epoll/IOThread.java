@@ -65,8 +65,10 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
     protected long handleEvent(int fd, int event, long now, long eventTimeoutThreshold) {
         T connection = getConnection(fd);
         if (connection == null) {
-            detach(scope, fd);
-            close(fd);
+//            if (event != 3)
+//                System.out.println("connection == null for fd " + fd + " and event " + event);
+//            detach(scope, fd);
+//            close(fd);
             return now;
         }
 
@@ -143,7 +145,7 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
     protected T getConnection(int fd) {
         T t;
         int index = fd / divider;
-        if (index >= connections.length || (t = connections[index]) == null) {
+        if (index >= connections.length || (t = connections[index]) == null || !t.isAlive()) {
             t = newConnections.remove(fd);
             if (t != null)
                 putIntoConnections(t);
@@ -192,16 +194,28 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
             }
         }
 
-        connection.setIsAlive(false);
+        synchronized (connection) {
+            if (!connection.isAlive())
+                return;
 
-        if (connection.ssl != 0) {
-            EpollSSL.closeSSL(connection.ssl);
-            connection.ssl = 0;
+            connection.setIsAlive(false);
+
+            if (connection.ssl != 0) {
+                EpollSSL.closeSSL(connection.ssl);
+                connection.ssl = 0;
+            }
+
+            try {
+                deleteConnection(connection.fd);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+
+            timeouts.remove(connection.getLastEvent());
+            detach(scope, connection.fd);
+            close(connection.fd);
         }
 
-        deleteConnection(connection.fd);
-        detach(scope, connection.fd);
-        close(connection.fd);
         try {
             onDisconnect(connection);
         } catch (Exception e) {
