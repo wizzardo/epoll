@@ -1,5 +1,6 @@
 package com.wizzardo.epoll;
 
+import com.wizzardo.epoll.readable.ReadableByteArray;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -11,12 +12,18 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class FdReuseConcurrencyTest {
@@ -362,6 +369,574 @@ public class FdReuseConcurrencyTest {
         } finally {
             closeQuietly(socketA);
             closeQuietly(socketB);
+            server.close();
+        }
+    }
+
+    @Test
+    public void testGetConnectionPromotesNewConnectionOverDeadSlot() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        int port = findFreePort();
+        AtomicReference<IOThread<Connection>> ioThreadRef = new AtomicReference<>();
+        EpollServer<Connection> server = new EpollServer<Connection>("127.0.0.1", port) {
+            @Override
+            protected IOThread<Connection> createIOThread(int number, int divider) {
+                IOThread<Connection> ioThread = new IOThread<Connection>(number, divider);
+                ioThreadRef.set(ioThread);
+                return ioThread;
+            }
+        };
+
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+        try {
+            IOThread<Connection> ioThread = ioThreadRef.get();
+            Connection deadConn = new Connection(42, 0, 1000);
+            deadConn.setIsAlive(false);
+            ioThread.putIntoConnections(deadConn);
+
+            Connection liveConn = new Connection(42, 0, 2000);
+            ioThread.newConnections.put(42, liveConn);
+
+            Connection resolved = ioThread.getConnection(42);
+            Assert.assertSame("Expected liveConn to be promoted over dead slot", liveConn, resolved);
+            Assert.assertSame("Expected connections array slot to hold liveConn",
+                    liveConn, ioThread.connections[42 / ioThread.divider]);
+            Assert.assertNull("Expected newConnections entry to be removed", ioThread.newConnections.get(42));
+        } finally {
+            server.close();
+        }
+    }
+
+    @Test
+    public void testConcurrentCloseAndTimeoutsDoNotThrowCME() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        int port = findFreePort();
+        ConcurrentLinkedQueue<Connection> activeConnections = new ConcurrentLinkedQueue<>();
+        AtomicReference<Throwable> unexpectedError = new AtomicReference<>();
+        AtomicBoolean running = new AtomicBoolean(true);
+
+        EpollServer<Connection> server = new EpollServer<Connection>("127.0.0.1", port) {
+            @Override
+            protected IOThread<Connection> createIOThread(int number, int divider) {
+                IOThread<Connection> ioThread = new IOThread<Connection>(number, divider) {
+                    private final byte[] drainBuf = new byte[1024];
+
+                    @Override
+                    public void onConnect(Connection connection) {
+                        activeConnections.add(connection);
+                    }
+
+                    @Override
+                    public void onRead(Connection connection) throws IOException {
+                        while (connection.read(drainBuf, 0, drainBuf.length, this) > 0) {
+                            // drain greeting bytes
+                        }
+                    }
+
+                    @Override
+                    public void onDisconnect(Connection connection) {
+                        activeConnections.remove(connection);
+                    }
+
+                    @Override
+                    public void onError(Connection connection, Exception e) {
+                        unexpectedError.compareAndSet(null, e);
+                    }
+                };
+                ioThread.setUncaughtExceptionHandler((t, e) -> unexpectedError.compareAndSet(null, e));
+                return ioThread;
+            }
+        };
+
+        server.setTTL(50);
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+
+        ConcurrentLinkedQueue<Socket> openedSockets = new ConcurrentLinkedQueue<>();
+        List<Thread> threads = new ArrayList<>();
+        try {
+            // 4 client threads connecting and greeting 20 sockets each
+            for (int c = 0; c < 4; c++) {
+                final int clientIdx = c;
+                Thread client = new Thread(() -> {
+                    for (int i = 0; i < 20 && running.get(); i++) {
+                        try {
+                            Socket s = new Socket();
+                            s.setTcpNoDelay(true);
+                            s.connect(new InetSocketAddress("127.0.0.1", port), 2000);
+                            openedSockets.add(s);
+                            s.getOutputStream().write(("c" + clientIdx + "-" + i + "\n").getBytes(StandardCharsets.UTF_8));
+                            s.getOutputStream().flush();
+                            Thread.sleep(ThreadLocalRandom.current().nextInt(5, 25));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }, "timeout-client-" + c);
+                threads.add(client);
+                client.start();
+            }
+
+            // 2 closer threads racing with IOThread.handleTimeOuts()
+            for (int k = 0; k < 2; k++) {
+                Thread closer = new Thread(() -> {
+                    while (running.get()) {
+                        Connection conn = activeConnections.poll();
+                        if (conn != null) {
+                            conn.close();
+                        } else {
+                            try {
+                                Thread.sleep(5);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    }
+                }, "timeout-closer-" + k);
+                threads.add(closer);
+                closer.start();
+            }
+
+            Thread.sleep(1500);
+            running.set(false);
+
+            for (Thread t : threads) {
+                t.join(5000);
+            }
+
+            Assert.assertNull("Unexpected error during concurrent close and timeouts: " + unexpectedError.get(),
+                    unexpectedError.get());
+        } finally {
+            running.set(false);
+            Socket s;
+            while ((s = openedSockets.poll()) != null) {
+                closeQuietly(s);
+            }
+            server.close();
+        }
+    }
+
+    @Test
+    public void testWriteAfterCloseDoesNotLeakToReusedFdDeterministic() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        int port = findFreePort();
+        AtomicInteger connectOrder = new AtomicInteger();
+        AtomicReference<Connection> connARef = new AtomicReference<>();
+        AtomicReference<Connection> connBRef = new AtomicReference<>();
+        CountDownLatch connAConnected = new CountDownLatch(1);
+        CountDownLatch connBConnected = new CountDownLatch(1);
+        CountDownLatch connADisconnected = new CountDownLatch(1);
+        CountDownLatch enteredActualWrite = new CountDownLatch(1);
+        CountDownLatch proceedToNativeWrite = new CountDownLatch(1);
+
+        EpollServer<Connection> server = new EpollServer<Connection>("127.0.0.1", port) {
+            @Override
+            protected IOThread<Connection> createIOThread(int number, int divider) {
+                return new IOThread<Connection>(number, divider) {
+                    private final byte[] drainBuf = new byte[1024];
+
+                    @Override
+                    public void onConnect(Connection connection) {
+                        int order = connectOrder.getAndIncrement();
+                        if (order == 0) {
+                            connARef.set(connection);
+                            connAConnected.countDown();
+                        } else if (order == 1) {
+                            connBRef.set(connection);
+                            connBConnected.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onRead(Connection connection) throws IOException {
+                        while (connection.read(drainBuf, 0, drainBuf.length, this) > 0) {
+                            // drain greeting bytes
+                        }
+                    }
+
+                    @Override
+                    public void onDisconnect(Connection connection) {
+                        if (connection == connARef.get()) {
+                            connADisconnected.countDown();
+                        }
+                    }
+                };
+            }
+        };
+
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+
+        Socket socketA = null;
+        Socket socketB = null;
+        try {
+            socketA = preBoundSocket();
+            connectAndGreet(socketA, port, "A");
+            Assert.assertTrue("connA did not connect", connAConnected.await(5, TimeUnit.SECONDS));
+            Connection connA = connARef.get();
+            int fdA = connA.fd;
+
+            // Pre-bind socketB before closing connA so client-side fd does not steal fdA
+            socketB = preBoundSocket();
+
+            ReadableByteArray blockingReadableForA = new ReadableByteArray("FOR_CLIENT_A\n".getBytes(StandardCharsets.UTF_8)) {
+                @Override
+                public int read(ByteBuffer byteBuffer) {
+                    int r = super.read(byteBuffer);
+                    enteredActualWrite.countDown();
+                    try {
+                        proceedToNativeWrite.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return r;
+                }
+            };
+
+            WorkerThread writer = new WorkerThread(() -> {
+                connA.write(blockingReadableForA, ByteBufferProvider.current());
+            }, "toctou-writer-A");
+            writer.start();
+
+            Assert.assertTrue("Writer did not enter actualWrite()", enteredActualWrite.await(5, TimeUnit.SECONDS));
+
+            connA.close();
+            Assert.assertTrue("connA did not disconnect", connADisconnected.await(5, TimeUnit.SECONDS));
+
+            connectAndGreet(socketB, port, "B");
+            Assert.assertTrue("connB did not connect", connBConnected.await(5, TimeUnit.SECONDS));
+            Connection connB = connBRef.get();
+            Assert.assertEquals("Expected connB to reuse fdA", fdA, connB.fd);
+
+            proceedToNativeWrite.countDown();
+            writer.join(5000);
+
+            List<String> receivedByB = readAvailableLines(socketB, 300);
+            Assert.assertTrue(
+                    "Cross-connection FD-reuse leak! Client B (fd=" + connB.fd
+                            + ") received Client A's payload: " + receivedByB,
+                    receivedByB.isEmpty()
+            );
+        } finally {
+            proceedToNativeWrite.countDown();
+            closeQuietly(socketA);
+            closeQuietly(socketB);
+            server.close();
+        }
+    }
+
+    @Test
+    public void testCloseDoesNotRecycleReadableDuringActualWrite() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        int port = findFreePort();
+        AtomicReference<Connection> connARef = new AtomicReference<>();
+        CountDownLatch connAConnected = new CountDownLatch(1);
+        CountDownLatch connADisconnected = new CountDownLatch(1);
+        CountDownLatch enteredRead = new CountDownLatch(1);
+        CountDownLatch allowReadFinish = new CountDownLatch(1);
+
+        EpollServer<Connection> server = new EpollServer<Connection>("127.0.0.1", port) {
+            @Override
+            protected IOThread<Connection> createIOThread(int number, int divider) {
+                return new IOThread<Connection>(number, divider) {
+                    private final byte[] drainBuf = new byte[1024];
+
+                    @Override
+                    public void onConnect(Connection connection) {
+                        connARef.set(connection);
+                        connAConnected.countDown();
+                    }
+
+                    @Override
+                    public void onRead(Connection connection) throws IOException {
+                        while (connection.read(drainBuf, 0, drainBuf.length, this) > 0) {
+                            // drain greeting bytes
+                        }
+                    }
+
+                    @Override
+                    public void onDisconnect(Connection connection) {
+                        connADisconnected.countDown();
+                    }
+                };
+            }
+        };
+
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+
+        Socket socketA = null;
+        try {
+            socketA = preBoundSocket();
+            connectAndGreet(socketA, port, "A");
+            Assert.assertTrue("connA did not connect", connAConnected.await(5, TimeUnit.SECONDS));
+            Connection connA = connARef.get();
+
+            // Match HttpConnection: ensure sending queue exists so write() enqueues the ReadableData
+            connA.safeCreateQueueIfNotExists();
+
+            AtomicBoolean inRead = new AtomicBoolean(false);
+            AtomicBoolean closedDuringRead = new AtomicBoolean(false);
+            AtomicInteger closeCount = new AtomicInteger();
+
+            ReadableByteArray trackedReadable = new ReadableByteArray("PAYLOAD_FOR_CLOSE_RACE\n".getBytes(StandardCharsets.UTF_8)) {
+                @Override
+                public int read(ByteBuffer byteBuffer) {
+                    inRead.set(true);
+                    try {
+                        int r = super.read(byteBuffer);
+                        enteredRead.countDown();
+                        allowReadFinish.await(5, TimeUnit.SECONDS);
+                        return r;
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return 0;
+                    } finally {
+                        inRead.set(false);
+                    }
+                }
+
+                @Override
+                public void close() {
+                    closeCount.incrementAndGet();
+                    if (inRead.get()) {
+                        closedDuringRead.set(true);
+                    }
+                }
+            };
+
+            WorkerThread writer = new WorkerThread(() -> {
+                connA.write(trackedReadable, ByteBufferProvider.current());
+            }, "buffer-race-writer");
+            writer.start();
+
+            Assert.assertTrue("Writer did not enter ReadableData.read()", enteredRead.await(5, TimeUnit.SECONDS));
+
+            connA.close();
+            Thread.sleep(50);
+            allowReadFinish.countDown();
+
+            writer.join(5000);
+            Assert.assertTrue("connA did not disconnect", connADisconnected.await(5, TimeUnit.SECONDS));
+
+            Assert.assertFalse("ReadableData.close() was invoked concurrently while actualWrite() was reading it!",
+                    closedDuringRead.get());
+            Assert.assertEquals("ReadableData.close() should be called exactly once", 1, closeCount.get());
+        } finally {
+            allowReadFinish.countDown();
+            closeQuietly(socketA);
+            server.close();
+        }
+    }
+
+    static class TaggedConnection extends Connection {
+        volatile String clientId;
+        final StringBuilder idBuf = new StringBuilder();
+        final AtomicLong seq = new AtomicLong();
+
+        TaggedConnection(int fd, int ip, int port) {
+            super(fd, ip, port);
+        }
+    }
+
+    @Test
+    public void testConcurrentBroadcastAndReconnectNoCrossDelivery() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        final int durationSeconds = Integer.getInteger("epoll.stress.seconds", 4);
+        final int port = findFreePort();
+        final StringBuilder padBuilder = new StringBuilder(2048);
+        for (int i = 0; i < 2048; i++) {
+            padBuilder.append('p');
+        }
+        final String padding2KB = padBuilder.toString();
+
+        final ConcurrentHashMap<String, TaggedConnection> activeConnections = new ConcurrentHashMap<>();
+        final AtomicBoolean running = new AtomicBoolean(true);
+        final AtomicLong clientIdSeq = new AtomicLong();
+        final AtomicLong verifiedMessages = new AtomicLong();
+        final AtomicInteger crossDeliveries = new AtomicInteger();
+        final AtomicReference<String> firstViolation = new AtomicReference<>();
+
+        EpollServer<TaggedConnection> server = new EpollServer<TaggedConnection>("127.0.0.1", port) {
+            @Override
+            protected TaggedConnection createConnection(int fd, int ip, int port) {
+                return new TaggedConnection(fd, ip, port);
+            }
+
+            @Override
+            protected IOThread<TaggedConnection> createIOThread(int number, int divider) {
+                return new IOThread<TaggedConnection>(number, divider) {
+                    private final byte[] readBuf = new byte[1024];
+
+                    @Override
+                    public void onRead(TaggedConnection connection) throws IOException {
+                        int r;
+                        while ((r = connection.read(readBuf, 0, readBuf.length, this)) > 0) {
+                            if (connection.clientId == null) {
+                                synchronized (connection.idBuf) {
+                                    for (int i = 0; i < r; i++) {
+                                        char ch = (char) readBuf[i];
+                                        if (ch == '\n') {
+                                            String id = connection.idBuf.toString().trim();
+                                            if (!id.isEmpty()) {
+                                                connection.clientId = id;
+                                                activeConnections.put(id, connection);
+                                            }
+                                            break;
+                                        }
+                                        connection.idBuf.append(ch);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onDisconnect(TaggedConnection connection) {
+                        String id = connection.clientId;
+                        if (id != null) {
+                            activeConnections.remove(id, connection);
+                        }
+                    }
+                };
+            }
+        };
+
+        server.setIoThreadsCount(4);
+        server.start();
+        server.waitTillStarted();
+
+        List<Thread> threads = new ArrayList<>();
+        try {
+            // 8 broadcaster WorkerThreads
+            for (int b = 0; b < 8; b++) {
+                Thread broadcaster = new WorkerThread(() -> {
+                    ByteBufferProvider provider = ByteBufferProvider.current();
+                    while (running.get()) {
+                        boolean any = false;
+                        for (TaggedConnection conn : activeConnections.values()) {
+                            if (!running.get()) {
+                                break;
+                            }
+                            String id = conn.clientId;
+                            if (id == null) {
+                                continue;
+                            }
+                            any = true;
+                            byte[] payload = ("MSG:" + id + ":" + conn.seq.incrementAndGet() + ":" + padding2KB + "\n")
+                                    .getBytes(StandardCharsets.UTF_8);
+                            conn.write(payload, provider);
+                        }
+                        if (!any) {
+                            try {
+                                Thread.sleep(2);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                    }
+                }, "stress-broadcaster-" + b);
+                broadcaster.setDaemon(true);
+                threads.add(broadcaster);
+                broadcaster.start();
+            }
+
+            // 1 off-thread server closer
+            Thread serverCloser = new Thread(() -> {
+                while (running.get()) {
+                    try {
+                        Thread.sleep(15);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    List<TaggedConnection> snapshot = new ArrayList<>(activeConnections.values());
+                    if (!snapshot.isEmpty()) {
+                        TaggedConnection victim = snapshot.get(ThreadLocalRandom.current().nextInt(snapshot.size()));
+                        victim.close();
+                    }
+                }
+            }, "stress-server-closer");
+            serverCloser.setDaemon(true);
+            threads.add(serverCloser);
+            serverCloser.start();
+
+            // 20 client churn threads
+            for (int c = 0; c < 20; c++) {
+                final int threadIdx = c;
+                Thread client = new Thread(() -> {
+                    while (running.get()) {
+                        String myClientId = "c" + threadIdx + "-" + clientIdSeq.incrementAndGet();
+                        String expectedPrefix = "MSG:" + myClientId + ":";
+                        Socket socket = null;
+                        try {
+                            socket = new Socket();
+                            socket.setTcpNoDelay(true);
+                            socket.setSoTimeout(50);
+                            socket.connect(new InetSocketAddress("127.0.0.1", port), 1000);
+                            socket.getOutputStream().write((myClientId + "\n").getBytes(StandardCharsets.UTF_8));
+                            socket.getOutputStream().flush();
+
+                            BufferedReader reader = new BufferedReader(
+                                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8)
+                            );
+                            long deadline = System.currentTimeMillis() + ThreadLocalRandom.current().nextInt(10, 41);
+                            while (running.get() && System.currentTimeMillis() < deadline) {
+                                try {
+                                    String line = reader.readLine();
+                                    if (line == null) {
+                                        break;
+                                    }
+                                    if (line.startsWith(expectedPrefix)) {
+                                        verifiedMessages.incrementAndGet();
+                                    } else {
+                                        crossDeliveries.incrementAndGet();
+                                        String snippet = line.substring(0, Math.min(line.length(), 120));
+                                        firstViolation.compareAndSet(null,
+                                                "Client " + myClientId + " received wrong line: " + snippet);
+                                    }
+                                } catch (SocketTimeoutException ignored) {
+                                }
+                            }
+                        } catch (IOException ignored) {
+                        } finally {
+                            closeQuietly(socket);
+                        }
+                    }
+                }, "stress-client-" + c);
+                client.setDaemon(true);
+                threads.add(client);
+                client.start();
+            }
+
+            Thread.sleep(durationSeconds * 1000L);
+            running.set(false);
+
+            for (Thread t : threads) {
+                t.join(5000);
+            }
+
+            System.out.println("epoll stress summary: durationSeconds=" + durationSeconds
+                    + ", verifiedMessages=" + verifiedMessages.get()
+                    + ", crossDeliveries=" + crossDeliveries.get()
+                    + ", firstViolation=" + firstViolation.get());
+
+            Assert.assertTrue("Expected verified messages > 0", verifiedMessages.get() > 0);
+            Assert.assertEquals("Cross-connection delivery detected! " + firstViolation.get(),
+                    0, crossDeliveries.get());
+        } finally {
+            running.set(false);
             server.close();
         }
     }
