@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentSkipListMap;
 
 import static com.wizzardo.epoll.Utils.readInt;
 
@@ -20,7 +21,7 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
     protected final int divider;
     protected T[] connections = (T[]) new Connection[1000];
     protected Map<Integer, T> newConnections = new ConcurrentHashMap<Integer, T>();
-    protected LinkedHashMap<Long, T> timeouts = new LinkedHashMap<Long, T>();
+    protected ConcurrentSkipListMap<Long, T> timeouts = new ConcurrentSkipListMap<Long, T>();
     protected Queue<Integer> closingConnections = new ConcurrentLinkedQueue<>();
 
     public IOThread(int number, int divider) {
