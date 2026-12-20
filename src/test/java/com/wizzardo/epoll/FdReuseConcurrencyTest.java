@@ -1,6 +1,7 @@
 package com.wizzardo.epoll;
 
 import com.wizzardo.epoll.readable.ReadableByteArray;
+import com.wizzardo.epoll.readable.ReadableData;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
@@ -1022,6 +1023,141 @@ public class FdReuseConcurrencyTest {
                     totalMs < 150
             );
         } finally {
+            server.close();
+        }
+    }
+
+    @Test
+    public void testWriteDuringMarkClosingDoesNotInvokeFalseOnComplete() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        final int port = findFreePort();
+        final CountDownLatch connected = new CountDownLatch(1);
+        final CountDownLatch disconnected = new CountDownLatch(1);
+        final CountDownLatch enteredRead = new CountDownLatch(1);
+        final CountDownLatch proceedToWrite = new CountDownLatch(1);
+        final CountDownLatch enteredSetIsAlive = new CountDownLatch(1);
+        final CountDownLatch releaseSetIsAlive = new CountDownLatch(1);
+        final AtomicBoolean onWriteDataCalled = new AtomicBoolean(false);
+        final AtomicBoolean onCompleteCalled = new AtomicBoolean(false);
+        final AtomicInteger closeCount = new AtomicInteger();
+
+        class ClosingWindowConnection extends Connection {
+            ClosingWindowConnection(int fd, int ip, int port) {
+                super(fd, ip, port);
+            }
+
+            @Override
+            protected void setIsAlive(boolean isAlive) {
+                if (!isAlive) {
+                    enteredSetIsAlive.countDown();
+                    try {
+                        releaseSetIsAlive.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                super.setIsAlive(isAlive);
+            }
+
+            @Override
+            public void onWriteData(ReadableData readable, boolean hasMore) {
+                onWriteDataCalled.set(true);
+            }
+        }
+
+        final AtomicReference<ClosingWindowConnection> connRef = new AtomicReference<>();
+
+        EpollServer<ClosingWindowConnection> server = new EpollServer<ClosingWindowConnection>("127.0.0.1", port) {
+            @Override
+            protected ClosingWindowConnection createConnection(int fd, int ip, int port) {
+                return new ClosingWindowConnection(fd, ip, port);
+            }
+
+            @Override
+            protected IOThread<ClosingWindowConnection> createIOThread(int number, int divider) {
+                return new IOThread<ClosingWindowConnection>(number, divider) {
+                    @Override
+                    public void onConnect(ClosingWindowConnection connection) {
+                        connRef.set(connection);
+                        connected.countDown();
+                    }
+
+                    @Override
+                    public void onDisconnect(ClosingWindowConnection connection) {
+                        disconnected.countDown();
+                    }
+                };
+            }
+        };
+
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+
+        Socket socket = null;
+        try {
+            socket = preBoundSocket();
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 5000);
+            Assert.assertTrue("Connection did not attach", connected.await(5, TimeUnit.SECONDS));
+            ClosingWindowConnection conn = connRef.get();
+            Assert.assertNotNull(conn);
+
+            ReadableByteArray smallReadable = new ReadableByteArray("SMALL_FRAME\n".getBytes(StandardCharsets.UTF_8)) {
+                @Override
+                public int read(ByteBuffer byteBuffer) {
+                    int r = super.read(byteBuffer);
+                    enteredRead.countDown();
+                    try {
+                        proceedToWrite.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return r;
+                }
+
+                @Override
+                public void onComplete() {
+                    onCompleteCalled.set(true);
+                }
+
+                @Override
+                public void close() {
+                    closeCount.incrementAndGet();
+                }
+            };
+
+            WorkerThread writer = new WorkerThread(() -> {
+                conn.write(smallReadable, ByteBufferProvider.current());
+            }, "mark-closing-writer");
+            writer.start();
+
+            Assert.assertTrue("Writer did not enter ReadableData.read()", enteredRead.await(5, TimeUnit.SECONDS));
+
+            Thread closer = new Thread(conn::close, "mark-closing-closer");
+            closer.start();
+
+            Assert.assertTrue("Closer did not enter setIsAlive(false)", enteredSetIsAlive.await(5, TimeUnit.SECONDS));
+            // Sanity check: we are inside the exact markClosing() -> setIsAlive(false) window
+            Assert.assertTrue("Expected conn.isAlive() to still be true inside paused setIsAlive(false)", conn.isAlive());
+            Assert.assertTrue("Expected fdState < 0 after markClosing()", conn.fdState.get() < 0);
+
+            proceedToWrite.countDown();
+            writer.join(5000);
+            Assert.assertFalse("Writer thread hung", writer.isAlive());
+
+            releaseSetIsAlive.countDown();
+            closer.join(5000);
+            Assert.assertTrue("conn did not disconnect", disconnected.await(5, TimeUnit.SECONDS));
+
+            Assert.assertFalse("False onComplete() invoked for unsent data during markClosing()!", onCompleteCalled.get());
+            Assert.assertFalse("False onWriteData() invoked for unsent data during markClosing()!", onWriteDataCalled.get());
+            Assert.assertEquals("ReadableData.close() should be called exactly once", 1, closeCount.get());
+            Assert.assertTrue("Expected unread(r) to restore remaining bytes", smallReadable.remains() > 0);
+        } finally {
+            proceedToWrite.countDown();
+            releaseSetIsAlive.countDown();
+            closeQuietly(socket);
             server.close();
         }
     }

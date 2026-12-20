@@ -98,6 +98,10 @@ public class Connection implements Cloneable, Closeable {
         return alive;
     }
 
+    protected boolean isClosingOrClosed() {
+        return !isAlive() || fdState.get() < 0;
+    }
+
     protected synchronized void setIsAlive(boolean isAlive) {
         alive = isAlive;
     }
@@ -119,7 +123,7 @@ public class Connection implements Cloneable, Closeable {
     }
 
     public boolean write(ReadableData readable, ByteBufferProvider bufferProvider) {
-        if (!isAlive()) {
+        if (isClosingOrClosed()) {
             IOTools.close(readable);
             return false;
         }
@@ -130,7 +134,7 @@ public class Connection implements Cloneable, Closeable {
                     while (!readable.isComplete() && actualWrite(readable, bufferProvider)) {
                     }
 
-                    if (!isAlive()) {
+                    if (isClosingOrClosed()) {
                         readableClosed = true;
                         IOTools.close(readable);
                         return false;
@@ -158,14 +162,14 @@ public class Connection implements Cloneable, Closeable {
                     return false;
                 } finally {
                     writer.set(null);
-                    if (!isAlive()) {
+                    if (isClosingOrClosed()) {
                         drainSending();
                     }
                 }
             } else {
                 safeCreateQueueIfNotExists();
                 sending.add(readable);
-                if (!isAlive()) {
+                if (isClosingOrClosed()) {
                     drainSending();
                     return false;
                 }
@@ -173,7 +177,7 @@ public class Connection implements Cloneable, Closeable {
             return write(bufferProvider);
         } else {
             sending.add(readable);
-            if (!isAlive()) {
+            if (isClosingOrClosed()) {
                 drainSending();
                 return false;
             }
@@ -199,19 +203,19 @@ public class Connection implements Cloneable, Closeable {
     public boolean write(ByteBufferProvider bufferProvider) {
         Queue<ReadableData> queue = this.sending;
         if (queue == null)
-            return isAlive();
-        if (!isAlive()) {
+            return !isClosingOrClosed();
+        if (isClosingOrClosed()) {
             drainSending();
             return false;
         }
 
-        while (!queue.isEmpty() && isAlive() && writer.compareAndSet(null, bufferProvider)) {
+        while (!queue.isEmpty() && !isClosingOrClosed() && writer.compareAndSet(null, bufferProvider)) {
             try {
                 ReadableData readable;
-                while (isAlive() && (readable = queue.peek()) != null) {
+                while (!isClosingOrClosed() && (readable = queue.peek()) != null) {
                     while (!readable.isComplete() && actualWrite(readable, bufferProvider)) {
                     }
-                    if (!isAlive())
+                    if (isClosingOrClosed())
                         return false;
                     if (!readable.isComplete())
                         return false;
@@ -230,12 +234,12 @@ public class Connection implements Cloneable, Closeable {
                 return false;
             } finally {
                 writer.set(null);
-                if (!isAlive()) {
+                if (isClosingOrClosed()) {
                     drainSending();
                 }
             }
         }
-        return isAlive();
+        return !isClosingOrClosed();
     }
 
     protected boolean tryAcquireFd() {
@@ -310,7 +314,7 @@ public class Connection implements Cloneable, Closeable {
      * @return true if connection is ready to write data
      */
     protected boolean actualWrite(ReadableData readable, ByteBufferProvider bufferProvider) throws IOException {
-        if (!isAlive())
+        if (isClosingOrClosed())
             return false;
 
         ByteBufferWrapper bb = readable.getByteBuffer(bufferProvider);
@@ -322,6 +326,7 @@ public class Connection implements Cloneable, Closeable {
                 int written = write(bb, bb.offset(), r);
 //                System.out.println("write: " + written + " (" + (readable.complete() - (r - written)) + "/" + readable.length() + ")" + " to " + this);
                 if (written < 0) {
+                    readable.unread(r);
                     return false;
                 }
                 if (written != r) {
@@ -468,11 +473,11 @@ public class Connection implements Cloneable, Closeable {
     }
 
     boolean prepareSSL() throws IOException {
-        if (ssl == 0)
-            ssl = epoll.createSSL(fd);
-
         if (!sslPrepared) {
             synchronized (this) {
+                if (ssl == 0)
+                    ssl = epoll.createSSL(fd);
+
                 if (!sslPrepared) {
                     try {
                         if (!clientMode)
