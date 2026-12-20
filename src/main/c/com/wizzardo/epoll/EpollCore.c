@@ -38,7 +38,7 @@ int create_and_bind(JNIEnv *env, const char *host, const char *port)
     int s, sfd, on;
 
     memset(&hints, 0, sizeof(struct addrinfo));
-    hints.ai_family = AF_UNSPEC;    /* Return IPv4 and IPv6 choices */
+    hints.ai_family = AF_INET;    /* IPv4 only, matching acceptConnections/connect/Connection.ip */
     hints.ai_socktype = SOCK_STREAM;    /* We want a TCP socket */
     hints.ai_flags = AI_PASSIVE;    /* All interfaces, will be ignored if host is not null */
 
