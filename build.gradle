@@ -29,25 +29,36 @@ apply from: 'gradle/sonatype.gradle'
 
 
 dependencies {
-    implementation "com.wizzardo.tools:tools-io:$toolsVersion"
     implementation "com.wizzardo.tools:tools-reflection:$toolsVersion"
-    implementation project(':natives:x32')
-    implementation project(':natives:x64')
-    implementation project(':natives:aarch64')
+    implementation "com.wizzardo.tools:tools-io:$toolsVersion"
+//    implementation project(':natives:x32')
+//    implementation project(':natives:x64')
+//    implementation project(':natives:aarch64')
+//    implementation project(':natives:macos-aarch64')
 
     testImplementation 'junit:junit:4.12'
     testImplementation "com.wizzardo.tools:tools:$toolsVersion"
+//    testImplementation "com.wizzardo:epoll:0.3.5-20220403.140452-18:natives-aarch64"
 }
 
 
 jar {
     dependsOn 'compileNatives'
+    if (project.version.toString().contains("SNAPSHOT")) {
+        from 'build/libepoll-core_x32.so'
+        from 'build/libepoll-ssl_x32.so'
+        from 'build/libepoll-core_x64.so'
+        from 'build/libepoll-ssl_x64.so'
+        from 'build/libepoll-core_aarch64.so'
+        from 'build/libepoll-ssl_aarch64.so'
+//        from 'build/libepoll-core_aarch64.dylib'
+    }
 }
 
 task compileNatives(type: Exec, dependsOn: ['prepareCoreHeaders', 'prepareSSLHeaders']) {
     doLast {
-        def proc = "./build_natives.sh".execute([], new File(project.projectDir.absolutePath))
-        proc.waitForProcessOutput(System.out, System.err)
+//        def proc = "./build_natives.sh".execute([], new File(project.projectDir.absolutePath))
+//        proc.waitForProcessOutput(System.out, System.err)
     }
     commandLine 'ls', 'build'
 }
@@ -61,4 +72,28 @@ task prepareCoreHeaders(type: Exec, dependsOn: ['compileJava']) {
 
 task prepareSSLHeaders(type: Exec, dependsOn: ['compileJava']) {
     commandLine 'javac', '-classpath', 'build/classes/java/main:' + sourceSets.main.runtimeClasspath.getAsPath(), '-h', cWorkDir, 'src/main/java/com/wizzardo/epoll/EpollSSL.java'
+}
+
+
+task resolveDependencies {
+    setDescription "Resolves all projects dependencies from the repository."
+    doLast {
+        rootProject.allprojects { project ->
+            Set<Configuration> configurations = project.buildscript.configurations + project.configurations
+            configurations.findAll { c -> c.canBeResolved }
+                    .forEach { c -> c.resolve() }
+        }
+    }
+}
+
+test {
+    testLogging {
+        events "passed", "skipped", "failed"
+        exceptionFormat = 'full'
+        showStandardStreams = true
+//        maxHeapSize = "128m"
+//        maxHeapSize = "256m"
+        maxHeapSize = "512m"
+//        maxHeapSize = "2560m"
+    }
 }

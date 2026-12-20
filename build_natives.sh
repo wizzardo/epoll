@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
+mkdir -p build
+
 docker buildx build --platform linux/386 -t epoll -f Dockerfile-x32 .
 docker create -ti --name dummy epoll bash
 docker cp dummy:/tmp/epoll/build/libepoll-core_x32.so build/

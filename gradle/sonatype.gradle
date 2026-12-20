@@ -73,6 +73,20 @@ publishing {
                     }
                 }
             }
+            pom.withXml {
+                asNode().dependencies[0].each { dep ->
+                    if (((Node) dep).children().any { ((Node) it).name().localPart == 'artifactId' && ((Node) it).value().text() == 'aarch64' }) {
+                        dep.children().find { it.name().localPart == 'artifactId' }.value = 'epoll'
+                        dep.appendNode('classifier', 'natives-aarch64')
+                    } else if (((Node) dep).children().any { ((Node) it).name().localPart == 'artifactId' && ((Node) it).value().text() == 'x32' }) {
+                        dep.children().find { it.name().localPart == 'artifactId' }.value = 'epoll'
+                        dep.appendNode('classifier', 'natives-x32')
+                    } else if (((Node) dep).children().any { ((Node) it).name().localPart == 'artifactId' && ((Node) it).value().text() == 'x64' }) {
+                        dep.children().find { it.name().localPart == 'artifactId' }.value = 'epoll'
+                        dep.appendNode('classifier', 'natives-x64')
+                    }
+                }
+            }
         }
     }
 
