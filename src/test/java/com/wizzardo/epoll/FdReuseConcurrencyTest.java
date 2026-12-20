@@ -940,4 +940,89 @@ public class FdReuseConcurrencyTest {
             server.close();
         }
     }
+
+    @Test
+    public void testOffThreadCloseWakesUpIOThreadImmediately() throws Exception {
+        Assume.assumeTrue("Requires Linux epoll native library", EpollCore.SUPPORTED);
+
+        final int port = findFreePort();
+        final AtomicReference<Connection> connRef = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> connectedLatchRef = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> disconnectedLatchRef = new AtomicReference<>();
+
+        EpollServer<Connection> server = new EpollServer<Connection>("127.0.0.1", port) {
+            @Override
+            protected IOThread<Connection> createIOThread(int number, int divider) {
+                return new IOThread<Connection>(number, divider) {
+                    @Override
+                    public void onConnect(Connection connection) {
+                        connRef.set(connection);
+                        CountDownLatch latch = connectedLatchRef.get();
+                        if (latch != null) {
+                            latch.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onDisconnect(Connection connection) {
+                        CountDownLatch latch = disconnectedLatchRef.get();
+                        if (latch != null) {
+                            latch.countDown();
+                        }
+                    }
+                };
+            }
+        };
+
+        server.setIoThreadsCount(1);
+        server.start();
+        server.waitTillStarted();
+
+        try {
+            final int iterations = 5;
+            StringBuilder latencies = new StringBuilder();
+            long totalMs = 0;
+
+            for (int i = 0; i < iterations; i++) {
+                CountDownLatch connected = new CountDownLatch(1);
+                CountDownLatch disconnected = new CountDownLatch(1);
+                connectedLatchRef.set(connected);
+                disconnectedLatchRef.set(disconnected);
+                connRef.set(null);
+
+                Socket socket = new Socket();
+                try {
+                    socket.connect(new InetSocketAddress("127.0.0.1", port), 5000);
+                    Assert.assertTrue("Connection did not attach on iteration " + i,
+                            connected.await(5, TimeUnit.SECONDS));
+                    Connection conn = connRef.get();
+                    Assert.assertNotNull(conn);
+
+                    // Ensure IOThread is completely idle inside waitForEvents(100)
+                    Thread.sleep(130);
+
+                    long startNanos = System.nanoTime();
+                    conn.close();
+                    Assert.assertTrue("onDisconnect did not fire on iteration " + i,
+                            disconnected.await(5, TimeUnit.SECONDS));
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    totalMs += elapsedMs;
+                    if (i > 0) {
+                        latencies.append(", ");
+                    }
+                    latencies.append(elapsedMs).append("ms");
+                } finally {
+                    closeQuietly(socket);
+                }
+            }
+
+            System.out.println("off-thread close wakeup latencies: [" + latencies + "], total=" + totalMs + "ms");
+            Assert.assertTrue(
+                    "Off-thread close did not wake IOThread immediately! totalMs=" + totalMs + " [" + latencies + "]",
+                    totalMs < 150
+            );
+        } finally {
+            server.close();
+        }
+    }
 }

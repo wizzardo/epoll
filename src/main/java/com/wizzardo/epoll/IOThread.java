@@ -22,7 +22,7 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
     protected T[] connections = (T[]) new Connection[1000];
     protected Map<Integer, T> newConnections = new ConcurrentHashMap<Integer, T>();
     protected ConcurrentSkipListMap<Long, T> timeouts = new ConcurrentSkipListMap<Long, T>();
-    protected Queue<Integer> closingConnections = new ConcurrentLinkedQueue<>();
+    protected Queue<T> closingConnections = new ConcurrentLinkedQueue<>();
 
     public IOThread(int number, int divider) {
         this.number = number;
@@ -41,6 +41,7 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
             long now = System.nanoTime() * 1000;
             long nowMinusSecond = now - 1_000_000_000_000L;// 1 sec
             int r = waitForEvents(100);
+            resetWakeup();
 //                System.out.println("events length: "+r);
             this.events.limit(r);
             this.events.get(events, 0, r);
@@ -60,12 +61,13 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
 
             handleClosingConnections();
         }
-        stopListening(scope);
+        handleClosingConnections();
+        stopScope();
     }
 
     protected long handleEvent(int fd, int event, long now, long eventTimeoutThreshold) {
         T connection = getConnection(fd);
-        if (connection == null) {
+        if (connection == null || !connection.isAlive()) {
 //            if (event != 3)
 //                System.out.println("connection == null for fd " + fd + " and event " + event);
 //            detach(scope, fd);
@@ -101,12 +103,15 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
             }
         }
 
+        if (!connection.isAlive())
+            return now;
+
         if (connection.getLastEvent() > eventTimeoutThreshold)
             return now;
 
         long key = connection.setLastEvent(now);
 //                System.out.println("update timeout for " + connection + " set " + now + " at " + System.currentTimeMillis());
-        timeouts.remove(key);
+        timeouts.remove(key, connection);
         timeouts.put(now++, connection);
         return now;
     }
@@ -123,23 +128,56 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
                 break;
 
             iterator.remove();
-            if (entry.getValue().isAlive() && entry.getValue().isInvalid(eventTime)) {
-                connection = deleteConnection(entry.getValue().fd);
-                if (connection != null) {
-//                        System.out.println("close by timeout: " + connection + "\t\tnow: " + eventTime + "\t" + System.currentTimeMillis());
-//                        System.out.println("closed: " + entry.getValue() + "\tlast event was: " + entry.getValue().getLastEvent());
-                    connection.close();
-                }
+            connection = entry.getValue();
+            if (connection.isAlive() && connection.isInvalid(eventTime)) {
+                connection.close();
             }
         }
     }
 
     protected void handleClosingConnections() {
-        Integer fd;
-        while ((fd = closingConnections.poll()) != null) {
-            T connection = deleteConnection(fd);
-            if (connection != null)
-                connection.close();
+        T connection;
+        while ((connection = closingConnections.poll()) != null) {
+            doClose(connection);
+        }
+    }
+
+    protected void doClose(T connection) {
+        connection.awaitFdIdle();
+
+        int fd = connection.fd;
+        if (fd < 0)
+            return;
+
+        if (connection.isAlive()) {
+            connection.setIsAlive(false);
+        }
+
+        if (connection.ssl != 0) {
+            EpollSSL.closeSSL(connection.ssl);
+            connection.ssl = 0;
+        }
+
+        try {
+            deleteConnection(connection);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+
+        timeouts.remove(connection.getLastEvent(), connection);
+        detach(scope, fd);
+        close(fd);
+        connection.fd = -1;
+
+        connection.drainSending();
+
+        try {
+            onDisconnect(connection);
+        } catch (Exception e) {
+            try {
+                onError(connection, e);
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -154,13 +192,19 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
         return t;
     }
 
-    private T deleteConnection(int fd) {
-        int index = fd / divider;
-        T connection = connections[index];
-        if (connection != null)
-            connections[index] = null;
+    private T deleteConnection(T connection) {
+        int fd = connection.fd;
+        if (fd < 0)
+            return null;
 
-        return connection;
+        T removed = null;
+        int index = fd / divider;
+        if (index < connections.length && connections[index] == connection) {
+            connections[index] = null;
+            removed = connection;
+        }
+        newConnections.remove(fd, connection);
+        return removed;
     }
 
     protected void putIntoConnections(T connection) {
@@ -178,52 +222,27 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
         newConnections.put(connection.fd, connection);
         connection.setIOThread(this);
         if (!attach(scope, connection.fd)) {
-            newConnections.remove(connection.fd);
+            newConnections.remove(connection.fd, connection);
             connection.close();
         }
     }
 
     void close(T connection) {
-        if (!connection.isAlive())
+        if (!connection.isAlive() && connection.closeQueued.get())
             return;
 
-        if (connection.clientMode) {
-            Thread currentThread = Thread.currentThread();
-            if (currentThread != this && (!(currentThread instanceof EpollCore) || ((EpollCore<?>) currentThread).scope != connection.epoll.scope)) {
-                closingConnections.add(connection.fd);
-                return;
+        connection.markClosing();
+        if (connection.isAlive()) {
+            synchronized (connection) {
+                if (connection.isAlive()) {
+                    connection.setIsAlive(false);
+                }
             }
         }
 
-        synchronized (connection) {
-            if (!connection.isAlive())
-                return;
-
-            connection.setIsAlive(false);
-
-            if (connection.ssl != 0) {
-                EpollSSL.closeSSL(connection.ssl);
-                connection.ssl = 0;
-            }
-
-            try {
-                deleteConnection(connection.fd);
-            } catch (Exception e) {
-                e.printStackTrace();
-            }
-
-            timeouts.remove(connection.getLastEvent());
-            detach(scope, connection.fd);
-            close(connection.fd);
-        }
-
-        try {
-            onDisconnect(connection);
-        } catch (Exception e) {
-            try {
-                onError(connection, e);
-            } catch (IOException ignored) {
-            }
+        if (connection.closeQueued.compareAndSet(false, true)) {
+            closingConnections.add(connection);
+            wakeup();
         }
     }
 

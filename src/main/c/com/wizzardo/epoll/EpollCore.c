@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <jni.h>
 #include "com_wizzardo_epoll_EpollCore.h"
@@ -9,6 +10,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -20,6 +22,7 @@ struct Scope {
     int maxEvents;
     int sfd;
     int efd;
+    int wakeupFd;
     jbyte* jEvents;
     struct epoll_event event;
     struct epoll_event *events;
@@ -281,6 +284,7 @@ JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_waitForEvents(JNIEnv *e
     struct epoll_event *events = scope->events;
     int sfd = scope->sfd;
     int efd = scope->efd;
+    int wakeupFd = scope->wakeupFd;
     jbyte *jEvents = scope->jEvents;
     int e;
 
@@ -291,6 +295,12 @@ JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_waitForEvents(JNIEnv *e
 
 //    fprintf(stderr, "get %d events on epoll %d\n", n, efd);
     for (i = 0; i < n; i++) {
+        if (events[i].data.fd == wakeupFd) {
+            uint64_t val;
+            ssize_t r = read(wakeupFd, &val, sizeof(val));
+            (void)r;
+            continue;
+        }
         e = events[i].events;
 //        fprintf(stderr, "fd: %d, event: %d, epoll: %d\n", events[i].data.fd, events[i].events, efd);
         if ((e & EPOLLERR) || (e & EPOLLHUP) || (e & EPOLLRDHUP) || (!(e & EPOLLIN) && !(e & EPOLLOUT))) {
@@ -416,13 +426,32 @@ JNIEXPORT void JNICALL Java_com_wizzardo_epoll_EpollCore_close(JNIEnv *env, jobj
 //    }
 }
 
+JNIEXPORT void JNICALL Java_com_wizzardo_epoll_EpollCore_wakeup(JNIEnv *env, jobject obj, jlong scopePointer) {
+    struct Scope *scope = (struct Scope *)scopePointer;
+    if (scope == NULL || scope->wakeupFd < 0) {
+        return;
+    }
+    uint64_t val = 1;
+    ssize_t r = write(scope->wakeupFd, &val, sizeof(val));
+    (void)r;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_wizzardo_epoll_EpollCore_stopListening(JNIEnv *env, jobject obj, jlong scopePointer)
 {
     struct Scope *scope = (struct Scope *)scopePointer;
     free(scope->events);
-    int s = close(scope->sfd);
+    int s = 0;
+    if (scope->sfd >= 0) {
+        s = close(scope->sfd);
+    }
+    if (scope->wakeupFd >= 0) {
+        close(scope->wakeupFd);
+    }
+    if (scope->efd >= 0) {
+        close(scope->efd);
+    }
     free(scope);
-    return  s  == 0;
+    return s == 0;
 }
 
 JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_createSocket(JNIEnv *env, jobject obj, jint divider, jint number)
@@ -545,6 +574,24 @@ JNIEXPORT jlong JNICALL Java_com_wizzardo_epoll_EpollCore_init(JNIEnv *env, jobj
         abort();
     }
 
+    int wakeupFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeupFd == -1) {
+        perror("eventfd on init");
+        close(efd);
+        abort();
+    }
+
+    struct epoll_event wakeupEvent;
+    memset(&wakeupEvent, 0, sizeof(wakeupEvent));
+    wakeupEvent.data.fd = wakeupFd;
+    wakeupEvent.events = EPOLLIN;
+    if (epoll_ctl(efd, EPOLL_CTL_ADD, wakeupFd, &wakeupEvent) == -1) {
+        perror("epoll_ctl on wakeupFd init");
+        close(wakeupFd);
+        close(efd);
+        abort();
+    }
+
     struct Scope *scope;
     scope = (struct Scope *)malloc(sizeof(struct Scope));
 
@@ -553,7 +600,9 @@ JNIEXPORT jlong JNICALL Java_com_wizzardo_epoll_EpollCore_init(JNIEnv *env, jobj
     /* Buffer where events are returned */
     (*scope).events = calloc(maxEvents, sizeof event);
     (*scope).event = event;
+    (*scope).sfd = -1;
     (*scope).efd = efd;
+    (*scope).wakeupFd = wakeupFd;
     (*scope).maxEvents = maxEvents;
     (*scope).jEvents = (*env)->GetDirectBufferAddress(env, bb);
 

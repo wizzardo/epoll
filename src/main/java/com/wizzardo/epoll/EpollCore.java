@@ -10,6 +10,7 @@ import java.net.InetAddress;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import static com.wizzardo.epoll.Utils.readInt;
@@ -38,6 +39,8 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
     protected volatile long ttl = 30000;
 
     private IOThread[] ioThreads;
+    private final AtomicBoolean wakeupSignaled = new AtomicBoolean(false);
+    protected final Object scopeCloseLock = new Object();
 
     static {
         boolean supported = false;
@@ -85,7 +88,7 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
         if (ioThreadsCount == 0) {
             IOThread<? extends T> ioThread = createIOThread(1, 1);
             ioThreadsCount = 1;
-            ioThread.scope = scope;
+            ioThread.replaceScope(scope);
             ioThreads = new IOThread[]{ioThread};
             ioThreads[0].setTTL(ttl);
             ioThreads[0].loadCertificates(sslConfig);
@@ -98,6 +101,7 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
                     long now = System.nanoTime() * 1000;
                     long nowMinusSecond = now - 1_000_000_000_000L; // 1 sec
                     int r = waitForEvents(100);
+                    ioThread.resetWakeup();
                     eventsBuffer.limit(r);
                     eventsBuffer.get(events, 0, r);
                     int i = 0;
@@ -107,7 +111,7 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
                             acceptConnections(newConnections);
                         } else {
                             int fd = readInt(events, i + 1);
-                            ioThread.handleEvent(fd, event, now, nowMinusSecond);
+                            now = ioThread.handleEvent(fd, event, now, nowMinusSecond);
                         }
                         i += 5;
                     }
@@ -121,7 +125,17 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
                     e.printStackTrace();
                 }
             }
-            stopListening(scope);
+            ioThread.handleClosingConnections();
+            synchronized (this.scopeCloseLock) {
+                synchronized (ioThread.scopeCloseLock) {
+                    long s = scope;
+                    scope = 0;
+                    ioThread.scope = 0;
+                    if (s != 0) {
+                        stopListening(s);
+                    }
+                }
+            }
             return;
         }
 
@@ -157,7 +171,7 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
         for (int i = 0; i < ioThreads.length; i++) {
             ioThreads[i].close();
         }
-        stopListening(scope);
+        stopScope();
     }
 
     public void setTTL(long milliseconds) {
@@ -168,10 +182,57 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
         return ttl;
     }
 
+    protected void wakeup() {
+        if (!running)
+            return;
+        if (wakeupSignaled.compareAndSet(false, true)) {
+            synchronized (scopeCloseLock) {
+                long s = scope;
+                if (s != 0) {
+                    wakeup(s);
+                }
+            }
+        }
+    }
+
+    protected void wakeupOnClose() {
+        synchronized (scopeCloseLock) {
+            long s = scope;
+            if (s != 0) {
+                wakeup(s);
+            }
+        }
+    }
+
+    protected void resetWakeup() {
+        wakeupSignaled.set(false);
+    }
+
+    protected void stopScope() {
+        synchronized (scopeCloseLock) {
+            long s = scope;
+            scope = 0;
+            if (s != 0) {
+                stopListening(s);
+            }
+        }
+    }
+
+    protected void replaceScope(long newScope) {
+        synchronized (scopeCloseLock) {
+            long old = scope;
+            scope = newScope;
+            if (old != 0 && old != newScope) {
+                stopListening(old);
+            }
+        }
+    }
+
     public void close() {
         synchronized (this) {
             if (running) {
                 running = false;
+                wakeupOnClose();
                 try {
                     join();
                 } catch (InterruptedException ignored) {
@@ -281,13 +342,23 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
 
     void mod(Connection connection, int mode) {
         if (connection.isAlive() && connection.getMode() != mode) {
-            synchronized (connection) {
-                if (connection.isAlive() && connection.getMode() != mode)
-                    if (!mod(scope, connection.fd, mode))
-                        connection.close();
-                    else
-                        connection.setMode(mode);
+            boolean shouldClose = false;
+            if (connection.tryAcquireFd()) {
+                try {
+                    synchronized (connection) {
+                        if (connection.isAlive() && connection.fd >= 0 && connection.getMode() != mode) {
+                            if (!mod(scope, connection.fd, mode))
+                                shouldClose = true;
+                            else
+                                connection.setMode(mode);
+                        }
+                    }
+                } finally {
+                    connection.releaseFd();
+                }
             }
+            if (shouldClose)
+                connection.close();
         }
     }
 
@@ -333,6 +404,8 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
     private native void listen(long scope, String host, String port) throws IOException;
 
     native boolean stopListening(long scope);
+
+    native void wakeup(long scope);
 
     private native int waitForEvents(long scope, int timeout);
 

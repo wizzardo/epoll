@@ -9,7 +9,10 @@ import java.nio.ByteBuffer;
 import java.util.Deque;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * @author: wizzardo
@@ -19,7 +22,11 @@ public class Connection implements Cloneable, Closeable {
     protected static final int EPOLLIN = 0x001;
     protected static final int EPOLLOUT = 0x004;
 
-    protected int fd;
+    protected static final ByteBufferProvider CLOSING_MARKER = () -> null;
+    protected static final int CLOSING_BIT = Integer.MIN_VALUE;
+
+    protected volatile int fd;
+    private final int initialFd;
     protected int ip, port;
     protected volatile Deque<ReadableData> sending;
     protected volatile IOThread epoll;
@@ -27,6 +34,9 @@ public class Connection implements Cloneable, Closeable {
     protected volatile boolean sslPrepared;
     protected volatile boolean clientMode = false;
     protected final AtomicReference<ByteBufferProvider> writer = new AtomicReference<>();
+    protected final AtomicInteger fdState = new AtomicInteger(0);
+    private volatile Thread closeWaiter;
+    protected final AtomicBoolean closeQueued = new AtomicBoolean(false);
     protected EpollInputStream inputStream;
     protected EpollOutputStream outputStream;
     protected volatile ReadListener<Connection> readListener;
@@ -38,10 +48,11 @@ public class Connection implements Cloneable, Closeable {
     private volatile boolean alive = true;
     volatile boolean readyToRead = true;
     private String ipString;
-    private long lastEvent;
+    private volatile long lastEvent;
 
     public Connection(int fd, int ip, int port) {
         this.fd = fd;
+        this.initialFd = fd;
         this.ip = ip;
         this.port = port;
     }
@@ -108,10 +119,21 @@ public class Connection implements Cloneable, Closeable {
     }
 
     public boolean write(ReadableData readable, ByteBufferProvider bufferProvider) {
+        if (!isAlive()) {
+            IOTools.close(readable);
+            return false;
+        }
         if (sending == null) {
             if (writer.compareAndSet(null, bufferProvider)) {
+                boolean readableClosed = false;
                 try {
                     while (!readable.isComplete() && actualWrite(readable, bufferProvider)) {
+                    }
+
+                    if (!isAlive()) {
+                        readableClosed = true;
+                        IOTools.close(readable);
+                        return false;
                     }
 
                     if (!readable.isComplete()) {
@@ -120,10 +142,14 @@ public class Connection implements Cloneable, Closeable {
                         return false;
                     }
 
+                    readableClosed = true;
                     readable.close();
                     readable.onComplete();
                     onWriteData(readable, false);
                 } catch (Exception e) {
+                    if (!readableClosed) {
+                        IOTools.close(readable);
+                    }
                     try {
                         onError(bufferProvider, e);
                     } catch (IOException ignored) {
@@ -132,14 +158,25 @@ public class Connection implements Cloneable, Closeable {
                     return false;
                 } finally {
                     writer.set(null);
+                    if (!isAlive()) {
+                        drainSending();
+                    }
                 }
             } else {
                 safeCreateQueueIfNotExists();
                 sending.add(readable);
+                if (!isAlive()) {
+                    drainSending();
+                    return false;
+                }
             }
             return write(bufferProvider);
         } else {
             sending.add(readable);
+            if (!isAlive()) {
+                drainSending();
+                return false;
+            }
             return write(bufferProvider);
         }
     }
@@ -162,14 +199,20 @@ public class Connection implements Cloneable, Closeable {
     public boolean write(ByteBufferProvider bufferProvider) {
         Queue<ReadableData> queue = this.sending;
         if (queue == null)
-            return true;
+            return isAlive();
+        if (!isAlive()) {
+            drainSending();
+            return false;
+        }
 
-        while (!queue.isEmpty() && writer.compareAndSet(null, bufferProvider)) {
+        while (!queue.isEmpty() && isAlive() && writer.compareAndSet(null, bufferProvider)) {
             try {
                 ReadableData readable;
-                while ((readable = queue.peek()) != null) {
+                while (isAlive() && (readable = queue.peek()) != null) {
                     while (!readable.isComplete() && actualWrite(readable, bufferProvider)) {
                     }
+                    if (!isAlive())
+                        return false;
                     if (!readable.isComplete())
                         return false;
 
@@ -187,13 +230,80 @@ public class Connection implements Cloneable, Closeable {
                 return false;
             } finally {
                 writer.set(null);
+                if (!isAlive()) {
+                    drainSending();
+                }
             }
         }
+        return isAlive();
+    }
+
+    protected boolean tryAcquireFd() {
+        int s;
+        do {
+            s = fdState.get();
+            if (s < 0)
+                return false;
+        } while (!fdState.compareAndSet(s, s + 1));
         return true;
     }
 
+    protected void releaseFd() {
+        if (fdState.decrementAndGet() == CLOSING_BIT) {
+            Thread waiter = closeWaiter;
+            if (waiter != null) {
+                LockSupport.unpark(waiter);
+            }
+        }
+    }
+
+    protected void markClosing() {
+        int s;
+        do {
+            s = fdState.get();
+            if (s < 0)
+                return;
+        } while (!fdState.compareAndSet(s, s | CLOSING_BIT));
+    }
+
+    protected void awaitFdIdle() {
+        markClosing();
+        if (fdState.get() == CLOSING_BIT)
+            return;
+
+        for (int i = 0; i < 64; i++) {
+            if (fdState.get() == CLOSING_BIT)
+                return;
+            Thread.yield();
+        }
+
+        boolean interrupted = false;
+        closeWaiter = Thread.currentThread();
+        try {
+            while (fdState.get() != CLOSING_BIT) {
+                LockSupport.park(this);
+                if (Thread.interrupted()) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            closeWaiter = null;
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     protected int write(ByteBufferWrapper wrapper, int off, int len) throws IOException {
-        return epoll.write(this, wrapper.address, off, len);
+        if (!tryAcquireFd())
+            return -1;
+        try {
+            if (!isAlive() || fd < 0)
+                return -1;
+            return epoll.write(this, wrapper.address, off, len);
+        } finally {
+            releaseFd();
+        }
     }
 
     /*
@@ -211,6 +321,9 @@ public class Connection implements Cloneable, Closeable {
 //              int written = epoll.write(this, bb.address, bb.offset(), r);
                 int written = write(bb, bb.offset(), r);
 //                System.out.println("write: " + written + " (" + (readable.complete() - (r - written)) + "/" + readable.length() + ")" + " to " + this);
+                if (written < 0) {
+                    return false;
+                }
                 if (written != r) {
                     readable.unread(r - written);
                     return false;
@@ -234,7 +347,16 @@ public class Connection implements Cloneable, Closeable {
         ByteBufferWrapper bb = bufferProvider.getBuffer();
         bb.clear();
         int l = Math.min(length, bb.limit());
-        int r = isAlive() ? epoll.read(this, bb.address, 0, l) : -1;
+        int r = -1;
+        if (tryAcquireFd()) {
+            try {
+                if (isAlive() && fd >= 0) {
+                    r = epoll.read(this, bb.address, 0, l);
+                }
+            } finally {
+                releaseFd();
+            }
+        }
         if (r > 0)
             bb.position(r);
         bb.flip();
@@ -243,13 +365,24 @@ public class Connection implements Cloneable, Closeable {
     }
 
     public void close() {
-        if (sending != null) {
-            for (ReadableData data : sending) {
-                IOTools.close(data);
+        epoll.close(this);
+    }
+
+    protected void drainSending() {
+        Queue<ReadableData> queue = this.sending;
+        if (queue == null)
+            return;
+
+        while (!queue.isEmpty() && writer.compareAndSet(null, CLOSING_MARKER)) {
+            try {
+                ReadableData data;
+                while ((data = queue.poll()) != null) {
+                    IOTools.close(data);
+                }
+            } finally {
+                writer.set(null);
             }
         }
-
-        epoll.close(this);
     }
 
     public boolean isSecured() {
@@ -294,7 +427,7 @@ public class Connection implements Cloneable, Closeable {
 
         Connection that = (Connection) o;
 
-        if (fd != that.fd) return false;
+        if (initialFd != that.initialFd) return false;
         if (ip != that.ip) return false;
         if (port != that.port) return false;
 
@@ -303,7 +436,7 @@ public class Connection implements Cloneable, Closeable {
 
     @Override
     public int hashCode() {
-        int result = fd;
+        int result = initialFd;
         result = 31 * result + ip;
         result = 31 * result + port;
         return result;
