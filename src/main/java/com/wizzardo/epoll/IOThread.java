@@ -279,9 +279,11 @@ public class IOThread<T extends Connection> extends EpollCore<T> {
 
     @Override
     public void close() {
-        if (isSecured())
-            EpollSSL.releaseSslContext(sslContextPointer);
         super.close();
+        if (isSecured() && sslContextPointer != 0) {
+            EpollSSL.releaseSslContext(sslContextPointer);
+            sslContextPointer = 0;
+        }
     }
 
     protected int write(Connection connection, long bbPointer, int off, int len) throws IOException {

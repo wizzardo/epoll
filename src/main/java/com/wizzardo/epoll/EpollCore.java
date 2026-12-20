@@ -136,6 +136,10 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
                     }
                 }
             }
+            if (ioThread.isSecured() && ioThread.sslContextPointer != 0) {
+                EpollSSL.releaseSslContext(ioThread.sslContextPointer);
+                ioThread.sslContextPointer = 0;
+            }
             return;
         }
 
@@ -308,15 +312,27 @@ public class EpollCore<T extends Connection> extends Thread implements ByteBuffe
             connection = factory.create(fd, 0, port);
         }
 
-        if (ssl) {
-            if (verifyCertValidity)
-                connection.ssl = EpollSSL.createSSL(EpollSSL.SSLClientContext.SSL_CLIENT_CONTEXT_POINTER, connection.fd);
-            else
-                connection.ssl = EpollSSL.createSSL(EpollSSL.SSLClientContextUntrusted.SSL_CLIENT_CONTEXT_POINTER, connection.fd);
-        }
-        connection.clientMode = true;
+        try {
+            if (ssl) {
+                if (verifyCertValidity)
+                    connection.ssl = EpollSSL.createSSL(EpollSSL.SSLClientContext.SSL_CLIENT_CONTEXT_POINTER, connection.fd);
+                else
+                    connection.ssl = EpollSSL.createSSL(EpollSSL.SSLClientContextUntrusted.SSL_CLIENT_CONTEXT_POINTER, connection.fd);
+            }
+            connection.clientMode = true;
 
-        connect(connection.fd, host, port);
+            connect(connection.fd, host, port);
+        } catch (Throwable t) {
+            if (connection.ssl != 0) {
+                EpollSSL.closeSSL(connection.ssl);
+                connection.ssl = 0;
+            }
+            if (connection.fd >= 0) {
+                close(connection.fd);
+                connection.fd = -1;
+            }
+            throw t;
+        }
 
         putConnection(connection);
         connection.setIpString(host);
