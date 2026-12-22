@@ -65,13 +65,8 @@ int create_and_bind(JNIEnv *env, const char *host, const char *port)
         if (s != 0) {
 //            fprintf(stderr, "can not set SO_REUSEADDR: %s\n", gai_strerror(s));
             throwException2(env, strerror(errno), "java/net/BindException");
-            return -1;
-        }
-
-        on = 1;
-        s =  setsockopt(sfd, SOL_SOCKET, TCP_DEFER_ACCEPT, &on, sizeof(on));
-        if (s != 0) {
-            fprintf(stderr, "can not set TCP_DEFER_ACCEPT: %s\n", gai_strerror(s));
+            close(sfd);
+            freeaddrinfo(result);
             return -1;
         }
 
@@ -94,6 +89,7 @@ int create_and_bind(JNIEnv *env, const char *host, const char *port)
         else
             throwException2(env, strerror(errno), "java/net/BindException");
 
+        freeaddrinfo(result);
         return -1;
     }
 
@@ -116,11 +112,6 @@ static int make_socket_nodelay(int sfd) {
     if(setsockopt(sfd, IPPROTO_TCP, TCP_QUICKACK, (char *) &flags, sizeof(int)) < 0) {
       perror ("setsockopt TCP_QUICKACK");
       return -1;
-    }
-
-    if (setsockopt(sfd, SOL_SOCKET, TCP_DEFER_ACCEPT, (char *) &flags, sizeof(int)) < 0) {
-        fprintf(stderr, "can not set TCP_DEFER_ACCEPT: %s\n", gai_strerror(s));
-        return -1;
     }
 
     return 0;
@@ -524,8 +515,6 @@ JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_createSocket(JNIEnv *en
 
 JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_connect(JNIEnv *env, jobject obj, jint fd, jstring host, jint port)
 {
-    const char *hhost = (*env)->GetStringUTFChars(env, host, NULL);
-
     int tcp_socket = fd;
 
     int on = 1;
@@ -536,12 +525,19 @@ JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollCore_connect(JNIEnv *env, jo
     }
 
     struct sockaddr_in serv_addr;
-    memset(&serv_addr, '0', sizeof(serv_addr));
+    memset(&serv_addr, 0, sizeof(serv_addr));
 
     serv_addr.sin_family = AF_INET;
     serv_addr.sin_port = htons(port);
 
-    if(inet_pton(AF_INET, hhost, &serv_addr.sin_addr)<=0){
+    const char *hhost = (*env)->GetStringUTFChars(env, host, NULL);
+    if (hhost == NULL) {
+        return -1;
+    }
+    int pton = inet_pton(AF_INET, hhost, &serv_addr.sin_addr);
+    (*env)->ReleaseStringUTFChars(env, host, hhost);
+
+    if (pton <= 0) {
         printf("inet_pton error occured\n");
         throwException(env, strerror(errno));
         return -1;
@@ -614,26 +610,40 @@ JNIEXPORT void JNICALL Java_com_wizzardo_epoll_EpollCore_listen(JNIEnv *env, job
 {
     struct Scope *scope = (struct Scope *)scopePointer;
     const char *pport = (*env)->GetStringUTFChars(env, port, NULL);
-    const char *hhost = host == NULL? NULL:((*env)->GetStringUTFChars(env, host, NULL));
+    if (pport == NULL) {
+        return;
+    }
+    const char *hhost = host == NULL ? NULL : (*env)->GetStringUTFChars(env, host, NULL);
+    if (host != NULL && hhost == NULL) {
+        (*env)->ReleaseStringUTFChars(env, port, pport);
+        return;
+    }
 
     int sfd = create_and_bind(env, hhost, pport);
+    (*env)->ReleaseStringUTFChars(env, port, pport);
+    if (hhost != NULL) {
+        (*env)->ReleaseStringUTFChars(env, host, hhost);
+    }
     if (sfd == -1)
         return;
 
     int s = make_socket_non_blocking(sfd);
     if (s == -1) {
+        close(sfd);
         throwException(env, strerror(errno));
         return;
     }
 
     s = make_socket_nodelay(sfd);
     if (s == -1) {
+        close(sfd);
         throwException(env, strerror(errno));
         return;
     }
 
     s = listen(sfd, SOMAXCONN);
     if (s == -1) {
+        close(sfd);
         throwException(env, strerror(errno));
         return;
     }
@@ -644,6 +654,7 @@ JNIEXPORT void JNICALL Java_com_wizzardo_epoll_EpollCore_listen(JNIEnv *env, job
     event.events = EPOLLIN | EPOLLET;
     s = epoll_ctl(efd, EPOLL_CTL_ADD, sfd, &event);
     if (s == -1) {
+        close(sfd);
         throwException(env, strerror(errno));
         return;
     }

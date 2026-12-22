@@ -97,24 +97,38 @@ JNIEXPORT jboolean JNICALL Java_com_wizzardo_epoll_EpollSSL_acceptSSL(JNIEnv *en
 
 JNIEXPORT void JNICALL Java_com_wizzardo_epoll_EpollSSL_loadCertificates(JNIEnv *env, jclass clazz, jlong sslContextPointer, jstring certFile, jstring keyFile){
     SSL_CTX *ctx = (SSL_CTX *) sslContextPointer;
-    const char *CertFile = ((*env)->GetStringUTFChars(env, certFile, NULL));
-    const char *KeyFile = ((*env)->GetStringUTFChars(env, keyFile, NULL));
+    const char *CertFile = (*env)->GetStringUTFChars(env, certFile, NULL);
+    if (CertFile == NULL) {
+        return;
+    }
+    const char *KeyFile = (*env)->GetStringUTFChars(env, keyFile, NULL);
+    if (KeyFile == NULL) {
+        (*env)->ReleaseStringUTFChars(env, certFile, CertFile);
+        return;
+    }
 
-	/* set the local certificate from CertFile */
+    /* set the local certificate from CertFile */
     if (SSL_CTX_use_certificate_file(ctx, CertFile, SSL_FILETYPE_PEM) <= 0) {
         ERR_print_errors_fp(stderr);
         throwException(env, strerror(errno));
+        goto cleanup;
     }
     /* set the private key from KeyFile (may be the same as CertFile) */
     if (SSL_CTX_use_PrivateKey_file(ctx, KeyFile, SSL_FILETYPE_PEM) <= 0) {
         ERR_print_errors_fp(stderr);
         throwException(env, strerror(errno));
+        goto cleanup;
     }
     /* verify private key */
     if (!SSL_CTX_check_private_key(ctx)) {
 //        fprintf(stderr, "Private key does not match the public certificate\n");
         throwException(env, strerror(errno));
+        goto cleanup;
     }
+
+cleanup:
+    (*env)->ReleaseStringUTFChars(env, certFile, CertFile);
+    (*env)->ReleaseStringUTFChars(env, keyFile, KeyFile);
 }
 
 JNIEXPORT jint JNICALL Java_com_wizzardo_epoll_EpollSSL_readSSL(JNIEnv *env, jclass clazz, jint fd, jlong bb, jint offset, jint length, jlong sslPointer) {
