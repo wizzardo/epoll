@@ -1,0 +1,165 @@
+name: Build Natives
+
+on:
+  workflow_call:
+    inputs:
+      publish_release:
+        description: Publish built native libraries to the rolling natives-latest GitHub Release
+        type: boolean
+        required: false
+        default: false
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish built native libraries to the rolling natives-latest GitHub Release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-headers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Generate JNI headers
+        run: ./gradlew --no-daemon prepareCoreHeaders prepareSSLHeaders
+
+      - name: Upload JNI headers
+        uses: actions/upload-artifact@v4
+        with:
+          name: jni-headers
+          path: src/main/c/com/wizzardo/epoll/*.h
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: prepare-headers
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            platform: linux/amd64
+            dockerfile: Dockerfile-x64
+          - arch: aarch64
+            platform: linux/arm64
+            dockerfile: Dockerfile-aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download JNI headers
+        uses: actions/download-artifact@v4
+        with:
+          name: jni-headers
+          path: src/main/c/com/wizzardo/epoll
+
+      - name: Set up QEMU
+        if: matrix.arch != 'x64'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build native libraries (${{ matrix.arch }})
+        run: |
+          docker buildx build \
+            --platform "${{ matrix.platform }}" \
+            --file "${{ matrix.dockerfile }}" \
+            --tag "epoll-natives:${{ matrix.arch }}" \
+            --load \
+            .
+
+      - name: Extract native libraries (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          mkdir -p out-natives
+          CONTAINER_NAME="epoll-extract-${{ matrix.arch }}"
+          trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$CONTAINER_NAME" "epoll-natives:${{ matrix.arch }}" >/dev/null
+          docker cp "$CONTAINER_NAME:/tmp/epoll/build/libepoll-core_${{ matrix.arch }}.so" out-natives/
+          docker cp "$CONTAINER_NAME:/tmp/epoll/build/libepoll-ssl_${{ matrix.arch }}.so" out-natives/
+          ls -la out-natives/
+          file out-natives/*.so
+
+      - name: Upload native libraries (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: natives-${{ matrix.arch }}
+          path: out-natives/*.so
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built native libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: natives-*
+          merge-multiple: true
+          path: natives-all
+
+      - name: Verify binaries and compute checksums
+        run: |
+          set -euo pipefail
+          cd natives-all
+          for f in libepoll-core_x64.so libepoll-ssl_x64.so libepoll-core_aarch64.so libepoll-ssl_aarch64.so; do
+            if [ ! -s "$f" ]; then
+              echo "Missing or empty native library: $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum libepoll-*.so > SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+
+      - name: Publish natives-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          TAG: natives-latest
+        run: |
+          set -euo pipefail
+          NOTES="$(cat <<EOF
+          Prebuilt Linux native libraries (x64, aarch64) built via Ubuntu 18.04 Dockerfiles.
+
+          - Commit: \`${COMMIT_SHA}\`
+          - Checksums:
+          \`\`\`
+          $(cat natives-all/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          )"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" natives-all/libepoll-*.so natives-all/SHA256SUMS.txt --clobber --repo "$REPO"
+            gh api -X PATCH "repos/${REPO}/git/refs/tags/${TAG}" -f sha="$COMMIT_SHA" -F force=true || true
+            gh release edit "$TAG" --title "Native Libraries (latest)" --notes "$NOTES" --prerelease --repo "$REPO"
+          else
+            gh release create "$TAG" natives-all/libepoll-*.so natives-all/SHA256SUMS.txt \
+              --target "$COMMIT_SHA" \
+              --title "Native Libraries (latest)" \
+              --notes "$NOTES" \
+              --prerelease \
+              --repo "$REPO"
+          fi

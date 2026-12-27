@@ -18,5 +18,6 @@ ENV PATH $PATH:$JAVA_HOME/bin
 WORKDIR /tmp/epoll
 COPY . .
 
+RUN mkdir -p build
 RUN gcc -g -Ofast -shared -fpic -o build/libepoll-core_x64.so -I '/usr/local/openjdk8/include/' -I '/usr/local/openjdk8/include/linux/' src/main/c/com/wizzardo/epoll/EpollCore.c
 RUN gcc    -Ofast -shared -fpic -o build/libepoll-ssl_x64.so -I '/usr/local/openjdk8/include/' -I '/usr/local/openjdk8/include/linux/' src/main/c/com/wizzardo/epoll/EpollSSL.c -lssl -lcrypto
