@@ -1,3 +1,7 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
 allprojects {
     apply plugin: 'java'
 
@@ -24,6 +28,14 @@ ext {
     descriptionString = 'Event-based socket server, which uses epoll'
 
     cWorkDir = 'src/main/c/com/wizzardo/epoll'
+    nativesRepo = project.findProperty('nativesRepo') ?: 'wizzardo/epoll'
+    nativesReleaseTag = project.findProperty('nativesReleaseTag') ?: 'natives-latest'
+    nativesFiles = [
+            'libepoll-core_x64.so',
+            'libepoll-ssl_x64.so',
+            'libepoll-core_aarch64.so',
+            'libepoll-ssl_aarch64.so'
+    ]
 }
 apply from: 'gradle/sonatype.gradle'
 
@@ -31,6 +43,7 @@ apply from: 'gradle/sonatype.gradle'
 dependencies {
     implementation "com.wizzardo.tools:tools-reflection:$toolsVersion"
     implementation "com.wizzardo.tools:tools-io:$toolsVersion"
+    implementation "com.wizzardo.tools:tools-exception:$toolsVersion"
 //    implementation project(':natives:x32')
 //    implementation project(':natives:x64')
 //    implementation project(':natives:aarch64')
@@ -42,11 +55,170 @@ dependencies {
 }
 
 
+task downloadNatives {
+    description = 'Downloads prebuilt native libraries from the GitHub Release.'
+    def outDir = layout.buildDirectory.get().asFile
+    def filesToFetch = project.ext.nativesFiles
+    def repo = project.ext.nativesRepo
+    def tag = project.ext.nativesReleaseTag
+    def skipDownload = project.findProperty('skipDownloadNatives')?.toString()?.toBoolean() ?: false
+    def forceDownload = project.findProperty('forceDownloadNatives')?.toString()?.toBoolean() ?: false
+
+    // Use onlyIf instead of outputs.files so Gradle never deletes pre-existing local or
+    // CI-downloaded binaries in build/ when the task has no prior execution history.
+    onlyIf {
+        if (skipDownload) {
+            logger.lifecycle("Skipping downloadNatives (-PskipDownloadNatives=true)")
+            return false
+        }
+        if (forceDownload) {
+            return true
+        }
+        boolean anyMissing = filesToFetch.any { f ->
+            def target = new File(outDir, f)
+            !target.exists() || target.length() == 0
+        }
+        if (!anyMissing) {
+            logger.lifecycle("All native libraries already present in ${outDir}; skipping downloadNatives.")
+        }
+        return anyMissing
+    }
+
+    doLast {
+        outDir.mkdirs()
+
+        def missing = filesToFetch.findAll { f ->
+            if (forceDownload) {
+                return true
+            }
+            def target = new File(outDir, f)
+            return !target.exists() || target.length() == 0
+        }
+
+        if (missing.isEmpty()) {
+            return
+        }
+
+        def token = System.getenv('GITHUB_TOKEN') ?: System.getenv('GH_TOKEN') ?: project.findProperty('githubToken')?.toString()
+
+        def openWithRedirects = { String initialUrl, String acceptHeader, String authToken ->
+            String currentUrl = initialUrl
+            String currentAuth = authToken
+            for (int hop = 0; hop < 10; hop++) {
+                HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection()
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 30000
+                conn.readTimeout = 120000
+                conn.setRequestProperty('User-Agent', 'epoll-gradle-build')
+                if (acceptHeader) {
+                    conn.setRequestProperty('Accept', acceptHeader)
+                }
+                if (currentAuth) {
+                    conn.setRequestProperty('Authorization', "Bearer ${currentAuth}")
+                }
+                int code = conn.responseCode
+                if (code in [301, 302, 303, 307, 308]) {
+                    String location = conn.getHeaderField('Location')
+                    conn.disconnect()
+                    if (!location) {
+                        throw new GradleException("Redirect (${code}) without Location header for ${currentUrl}")
+                    }
+                    currentUrl = new URL(new URL(currentUrl), location).toString()
+                    // Never forward Authorization header across redirects (e.g. api.github.com -> objects.githubusercontent.com)
+                    currentAuth = null
+                    continue
+                }
+                return [conn: conn, code: code, url: currentUrl]
+            }
+            throw new GradleException("Too many redirects while downloading ${initialUrl}")
+        }
+
+        def downloadToFile = { String url, File dest, String acceptHeader, String authToken ->
+            def res = openWithRedirects(url, acceptHeader, authToken)
+            HttpURLConnection conn = res.conn
+            int code = res.code
+            if (code != 200) {
+                conn.disconnect()
+                throw new GradleException(
+                        "Failed to download ${dest.name} from ${url} (HTTP ${code}). " +
+                        "Ensure the 'Build Natives' GitHub Actions workflow has published release '${tag}' " +
+                        "for '${repo}', or run ./build_natives.sh locally (or pass -PskipDownloadNatives=true)."
+                )
+            }
+            File tmp = new File(dest.parentFile, "${dest.name}.tmp")
+            try {
+                conn.inputStream.withCloseable { input ->
+                    tmp.withOutputStream { output ->
+                        output << input
+                    }
+                }
+                if (!tmp.exists() || tmp.length() == 0) {
+                    throw new GradleException("Downloaded empty file for ${dest.name} from ${url}")
+                }
+                Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (Throwable t) {
+                if (tmp.exists()) {
+                    tmp.delete()
+                }
+                throw t
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        Map<String, String> assetUrls = null
+        boolean useApi = (token != null && !token.trim().isEmpty())
+        if (useApi) {
+            String apiUrl = "https://api.github.com/repos/${repo}/releases/tags/${tag}"
+            def res = openWithRedirects(apiUrl, 'application/vnd.github+json', token)
+            HttpURLConnection conn = res.conn
+            int code = res.code
+            if (code == 200) {
+                def jsonText = conn.inputStream.getText('UTF-8')
+                conn.disconnect()
+                def release = new JsonSlurper().parseText(jsonText)
+                assetUrls = [:]
+                release.assets?.each { asset ->
+                    assetUrls[asset.name.toString()] = asset.url.toString()
+                }
+            } else if (code == 401 || code == 403) {
+                conn.disconnect()
+                logger.warn("GitHub API returned HTTP ${code} for ${apiUrl}; falling back to unauthenticated release download.")
+                useApi = false
+            } else {
+                conn.disconnect()
+                throw new GradleException(
+                        "Failed to query GitHub release '${tag}' from ${apiUrl} (HTTP ${code}). " +
+                        "Ensure the 'Build Natives' GitHub Actions workflow has published release '${tag}' " +
+                        "for '${repo}', or run ./build_natives.sh locally (or pass -PskipDownloadNatives=true)."
+                )
+            }
+        }
+
+        missing.each { fileName ->
+            File dest = new File(outDir, fileName)
+            if (useApi) {
+                String assetUrl = assetUrls[fileName]
+                if (!assetUrl) {
+                    throw new GradleException(
+                            "Asset '${fileName}' not found in GitHub release '${tag}' of '${repo}'. " +
+                            "Run the 'Build Natives' GitHub Actions workflow or ./build_natives.sh locally."
+                    )
+                }
+                logger.lifecycle("Downloading ${fileName} from release ${tag} via GitHub API...")
+                downloadToFile(assetUrl, dest, 'application/octet-stream', token)
+            } else {
+                String directUrl = "https://github.com/${repo}/releases/download/${tag}/${fileName}"
+                logger.lifecycle("Downloading ${fileName} from ${directUrl}...")
+                downloadToFile(directUrl, dest, null, null)
+            }
+        }
+    }
+}
+
 jar {
-    dependsOn 'compileNatives'
+    dependsOn 'downloadNatives'
     if (project.version.toString().contains("SNAPSHOT")) {
-        from 'build/libepoll-core_x32.so'
-        from 'build/libepoll-ssl_x32.so'
         from 'build/libepoll-core_x64.so'
         from 'build/libepoll-ssl_x64.so'
         from 'build/libepoll-core_aarch64.so'
@@ -55,23 +227,22 @@ jar {
     }
 }
 
-task compileNatives(type: Exec, dependsOn: ['prepareCoreHeaders', 'prepareSSLHeaders']) {
-    doLast {
-//        def proc = "./build_natives.sh".execute([], new File(project.projectDir.absolutePath))
-//        proc.waitForProcessOutput(System.out, System.err)
-    }
-    commandLine 'ls', 'build'
-}
-
 task prepareCoreHeaders(type: Exec, dependsOn: ['compileJava']) {
     doFirst {
-        sourceSets.main.runtimeClasspath.each { println it }
+        def tmpDir = layout.buildDirectory.dir('tmp/headers').get().asFile
+        tmpDir.mkdirs()
+        def cp = sourceSets.main.output.classesDirs.asPath + File.pathSeparator + sourceSets.main.runtimeClasspath.asPath
+        commandLine 'javac', '-classpath', cp, '-d', tmpDir.absolutePath, '-h', file(cWorkDir).absolutePath, 'src/main/java/com/wizzardo/epoll/EpollCore.java'
     }
-    commandLine 'javac', '-classpath', 'build/classes/java/main:' + sourceSets.main.runtimeClasspath.getAsPath(), '-h', cWorkDir, 'src/main/java/com/wizzardo/epoll/EpollCore.java'
 }
 
 task prepareSSLHeaders(type: Exec, dependsOn: ['compileJava']) {
-    commandLine 'javac', '-classpath', 'build/classes/java/main:' + sourceSets.main.runtimeClasspath.getAsPath(), '-h', cWorkDir, 'src/main/java/com/wizzardo/epoll/EpollSSL.java'
+    doFirst {
+        def tmpDir = layout.buildDirectory.dir('tmp/headers').get().asFile
+        tmpDir.mkdirs()
+        def cp = sourceSets.main.output.classesDirs.asPath + File.pathSeparator + sourceSets.main.runtimeClasspath.asPath
+        commandLine 'javac', '-classpath', cp, '-d', tmpDir.absolutePath, '-h', file(cWorkDir).absolutePath, 'src/main/java/com/wizzardo/epoll/EpollSSL.java'
+    }
 }
 
 
@@ -87,6 +258,7 @@ task resolveDependencies {
 }
 
 test {
+    dependsOn 'downloadNatives'
     testLogging {
         events "passed", "skipped", "failed"
         exceptionFormat = 'full'
